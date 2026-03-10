@@ -6,7 +6,7 @@ from nanovllm.sampling_params import SamplingParams
 
 
 class SequenceStatus(Enum):
-    WAITING = auto()
+    WAITING = auto() # Q: 只知道是枚举，但具体的auto是用来做什么的呢
     RUNNING = auto()
     FINISHED = auto()
 
@@ -17,13 +17,13 @@ class Sequence:
 
     def __init__(self, token_ids: list[int], sampling_params = SamplingParams()):
         self.seq_id = next(Sequence.counter)
-        self.status = SequenceStatus.WAITING
+        self.status = SequenceStatus.WAITING # 初始启动一定是等待状态
         self.token_ids = copy(token_ids)
-        self.last_token = token_ids[-1]
+        self.last_token = token_ids[-1] 
         self.num_tokens = len(self.token_ids)
-        self.num_prompt_tokens = len(token_ids)
-        self.num_cached_tokens = 0
-        self.block_table = []
+        self.num_prompt_tokens = len(token_ids) # 一开始传入的token数
+        self.num_cached_tokens = 0 # Q：什么时候会存token呢？
+        self.block_table = [] # 每个sequence维护一个block_table，Q：这个block_table是 logical block table还是physical block table？ 
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
@@ -62,7 +62,7 @@ class Sequence:
     def last_block_num_tokens(self):
         return self.num_tokens - (self.num_blocks - 1) * self.block_size
 
-    def block(self, i):
+    def block(self, i): # 获取第i个block的token ids
         assert 0 <= i < self.num_blocks
         return self.token_ids[i*self.block_size: (i+1)*self.block_size]
 

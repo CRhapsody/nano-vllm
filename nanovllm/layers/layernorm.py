@@ -14,7 +14,7 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(hidden_size))
 
     @torch.compile
-    def rms_forward(
+    def rms_forward( # 和一般的rmsnorm相同，只不过mul_是原地操作，而不是返回新的tensor
         self,
         x: torch.Tensor,
     ) -> torch.Tensor:
@@ -45,6 +45,6 @@ class RMSNorm(nn.Module):
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
-            return self.rms_forward(x)
+            return self.rms_forward(x) # embedding层之后，rms之前是没有残差的，所以直接调用rms_forward
         else:
-            return self.add_rms_forward(x, residual)
+            return self.add_rms_forward(x, residual) # 在decoder层中，rms之前是有残差的，所以调用add_rms_forward

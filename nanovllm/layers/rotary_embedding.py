@@ -48,7 +48,6 @@ class RotaryEmbedding(nn.Module):
         return query, key
 
 
-@lru_cache(1)
 def get_rope(
     head_size: int,
     rotary_dim: int,
@@ -56,6 +55,28 @@ def get_rope(
     base: float,
     rope_scaling: dict | None = None,
 ):
-    assert rope_scaling is None
+    # 将 dict 转为可哈希的 tuple，以便 lru_cache 缓存
+    hashable_rope_scaling = (
+        tuple(sorted(rope_scaling.items())) if rope_scaling is not None else None
+    )
+    return _get_rope_cached(head_size, rotary_dim, max_position, base, hashable_rope_scaling)
+
+
+@lru_cache(1)
+def _get_rope_cached(
+    head_size: int,
+    rotary_dim: int,
+    max_position: int,
+    base: float,
+    rope_scaling: tuple | None = None,
+):
+    # assert rope_scaling is None
+    if rope_scaling is not None:
+        scaling_dict = dict(rope_scaling)
+        rope_type = scaling_dict.get("rope_type", scaling_dict.get("type", "default"))
+        if rope_type != "default":
+            raise NotImplementedError(
+                f"rope_scaling type '{rope_type}' is not supported, only 'default' (no scaling) is implemented"
+            )
     rotary_emb = RotaryEmbedding(head_size, rotary_dim, max_position, base)
     return rotary_emb

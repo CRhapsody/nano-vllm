@@ -1,4 +1,11 @@
 import os
+os.environ["CUDA_VISIBLE_DEVICES"] = "4,5,6,7"
+# 预加载 PyTorch 自带的 cublas 库，避免与系统 CUDA 12.9 的 cublasLt 版本冲突
+import ctypes
+import nvidia.cublas.lib
+_nvidia_lib = os.path.dirname(nvidia.cublas.lib.__file__)
+ctypes.CDLL(os.path.join(_nvidia_lib, "libcublasLt.so.12"))
+ctypes.CDLL(os.path.join(_nvidia_lib, "libcublas.so.12"))
 import time
 from random import randint, seed
 from nanovllm import LLM, SamplingParams
@@ -11,8 +18,8 @@ def main():
     max_input_len = 1024
     max_ouput_len = 1024
 
-    path = os.path.expanduser("~/huggingface/Qwen3-0.6B/")
-    llm = LLM(path, enforce_eager=False, max_model_len=4096)
+    path = os.path.expanduser("/data/Qwen3-8B/")
+    llm = LLM(path, enforce_eager=False, max_model_len=4096, tensor_parallel_size=4)
 
     prompt_token_ids = [[randint(0, 10000) for _ in range(randint(100, max_input_len))] for _ in range(num_seqs)]
     sampling_params = [SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=randint(100, max_ouput_len)) for _ in range(num_seqs)]

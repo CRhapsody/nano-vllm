@@ -3,7 +3,7 @@ import torch
 
 
 @dataclass
-class Context:
+class Context: # 上下文，用来记录当前的推理状态，减少模块依赖，减少参数传递。Q: 为什么是这些参数？
     is_prefill: bool = False
     cu_seqlens_q: torch.Tensor | None = None
     cu_seqlens_k: torch.Tensor | None = None

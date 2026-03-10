@@ -193,3 +193,8 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+# Large profile files
+profile_results/
+debug_tensors/
+debug_data_matmul_2.pt
+cursor-chat/

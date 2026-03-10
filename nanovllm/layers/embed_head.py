@@ -34,11 +34,11 @@ class VocabParallelEmbedding(nn.Module):
     def forward(self, x: torch.Tensor):
         if self.tp_size > 1:
             mask = (x >= self.vocab_start_idx) & (x < self.vocab_end_idx)
-            x = mask * (x - self.vocab_start_idx)
-        y = F.embedding(x, self.weight)
+            x = mask * (x - self.vocab_start_idx) #Q:为什么还要减掉vocab_start_idx？
+        y = F.embedding(x, self.weight) #Q: 这个embedding的详细计算步骤是什么？它和普通的linear层是不同的，因为x的shape是(batch_size, seq_len, vocab_size)，而weight的shape是(vocab_size/tp_size, embedding_dim)，直接做乘法是无法对应的
         if self.tp_size > 1:
-            y = mask.unsqueeze(1) * y
-            dist.all_reduce(y)
+            y = mask.unsqueeze(1) * y #Q: 讲一下shape吧，我对这里的shape还不清楚
+            dist.all_reduce(y) # 依照我的理解，这是权重并行且为行并行，所以各个gpu计算完成后需要all_reduce，会将各个gpu上的所有相同shape的tensor进行相加，得到最终的tensor。
         return y
 
 
@@ -57,10 +57,10 @@ class ParallelLMHead(VocabParallelEmbedding):
         context = get_context()
         if context.is_prefill:
             last_indices = context.cu_seqlens_q[1:] - 1
-            x = x[last_indices].contiguous()
+            x = x[last_indices].contiguous() # Q: 这里为什么prefill只需要最后一个token的embedding？
         logits = F.linear(x, self.weight)
         if self.tp_size > 1:
             all_logits = [torch.empty_like(logits) for _ in range(self.tp_size)] if self.tp_rank == 0 else None
-            dist.gather(logits, all_logits, 0)
+            dist.gather(logits, all_logits, 0) # Q: 需要一个gather的使用方法。依照我的理解，这是权重并行且为列并行，所以各个gpu计算完成后需要gather。gather的第一个参数是待gather的tensor，第二个参数是存放gather结果的tensor（由rank0准备），第三个参数是目标rank。
             logits = torch.cat(all_logits, -1) if self.tp_rank == 0 else None
         return logits

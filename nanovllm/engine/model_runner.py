@@ -1,3 +1,4 @@
+import os
 import pickle
 import torch
 import torch.distributed as dist
@@ -23,25 +24,94 @@ class ModelRunner:
         self.rank = rank
         self.event = event
 
-        dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
+        # # 检查 CUDA 是否可用
+        # if not torch.cuda.is_available():
+        #     cuda_visible = os.environ.get('CUDA_VISIBLE_DEVICES', 'Not set')
+        #     ld_library_path = os.environ.get('LD_LIBRARY_PATH', 'Not set')
+            
+        #     # 尝试诊断问题
+        #     diagnostic_info = []
+        #     diagnostic_info.append(f"PyTorch version: {torch.__version__}")
+        #     diagnostic_info.append(f"CUDA compiled version: {torch.version.cuda}")
+        #     diagnostic_info.append(f"CUDA backend built: {torch.backends.cuda.is_built()}")
+        #     diagnostic_info.append(f"cuDNN available: {torch.backends.cudnn.is_available()}")
+            
+        #     # 检查设备文件
+        #     import glob
+        #     nvidia_devices = glob.glob('/dev/nvidia*')
+        #     diagnostic_info.append(f"NVIDIA device files: {len(nvidia_devices)} found")
+            
+        #     # 检查 CUDA 驱动
+        #     try:
+        #         import ctypes
+        #         libcuda = ctypes.CDLL('libcuda.so.1')
+        #         cuInit = libcuda.cuInit
+        #         cuInit.argtypes = [ctypes.c_uint]
+        #         cuInit.restype = ctypes.c_int
+        #         result = cuInit(0)
+        #         if result == 0:
+        #             diagnostic_info.append("CUDA driver: Initialized successfully")
+        #         else:
+        #             diagnostic_info.append(f"CUDA driver: cuInit failed with error {result} (100=NO_DEVICE)")
+        #     except Exception as e:
+        #         diagnostic_info.append(f"CUDA driver: Cannot load ({e})")
+            
+        #     raise RuntimeError(
+        #         f"CUDA is not available. This usually indicates a container/environment configuration issue.\n\n"
+        #         f"Diagnostic information:\n" + "\n".join(f"  - {info}" for info in diagnostic_info) + "\n\n"
+        #         f"Environment variables:\n"
+        #         f"  CUDA_VISIBLE_DEVICES: {cuda_visible}\n"
+        #         f"  LD_LIBRARY_PATH: {ld_library_path[:200]}...\n\n"
+        #         f"Possible solutions:\n"
+        #         f"1. If running in Docker, ensure GPU access is enabled:\n"
+        #         f"   docker run --gpus all ...\n"
+        #         f"   or use nvidia-docker2\n\n"
+        #         f"2. If running in a container, check device mounting:\n"
+        #         f"   ls -la /dev/nvidia*\n\n"
+        #         f"3. Verify NVIDIA driver is accessible:\n"
+        #         f"   python3 /app/nano-vllm/test_cuda_direct.py\n\n"
+        #         f"4. Run full diagnostics:\n"
+        #         f"   python3 /app/nano-vllm/diagnose_cuda.py\n\n"
+        #         f"5. Check if this is a container environment issue - GPU devices may not be properly passed to the container."
+        #     )
+        
+        # # 检查是否有足够的 GPU
+        # if torch.cuda.device_count() < self.world_size:
+        #     raise RuntimeError(
+        #         f"Not enough GPUs available. Required: {self.world_size}, "
+        #         f"Available: {torch.cuda.device_count()}\n"
+        #         f"CUDA_VISIBLE_DEVICES: {os.environ.get('CUDA_VISIBLE_DEVICES', 'Not set')}"
+        #     )
+        
+        # 初始化分布式环境
+        # NCCL 用于多 GPU 之间的通信，需要先确保 CUDA 可用
+        dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank) #Q:这里用来做什么？？？
         torch.cuda.set_device(rank)
-        default_dtype = torch.get_default_dtype()
+
+        # 设置默认数据类型和设备
+        default_dtype = torch.get_default_dtype() # float32
         torch.set_default_dtype(hf_config.torch_dtype)
         torch.set_default_device("cuda")
+
+        # 加载模型 Q: 以后详细讲
         self.model = Qwen3ForCausalLM(hf_config)
         load_model(self.model, config.model)
         self.sampler = Sampler()
+
+        # 预热模型，避免第一次推理时出现性能瓶颈
         self.warmup_model()
+
+        # 分配KV缓存
         self.allocate_kv_cache()
-        if not self.enforce_eager:
+        if not self.enforce_eager: # 是否开启cuda graph 优化；在调试代码时关闭方便调试
             self.capture_cudagraph()
-        torch.set_default_device("cpu")
+        torch.set_default_device("cpu") # 重新设置为cpu，因为后面的部分操作是在cpu上的。Q：哪些操作
         torch.set_default_dtype(default_dtype)
 
-        if self.world_size > 1:
+        if self.world_size > 1: # Q: 后面代码的设置方法和spwan调用有什么区别，请详细距离说明
             if rank == 0:
                 self.shm = SharedMemory(name="nanovllm", create=True, size=2**20)
-                dist.barrier()
+                dist.barrier() # Q: barrier是什么，在这里是怎么用的？A: 等待所有进程都执行到这一步，然后继续执行后续的代码。
             else:
                 dist.barrier()
                 self.shm = SharedMemory(name="nanovllm")
@@ -56,7 +126,8 @@ class ModelRunner:
         if not self.enforce_eager:
             del self.graphs, self.graph_pool
         torch.cuda.synchronize()
-        dist.destroy_process_group()
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
     def loop(self):
         while True:
@@ -67,8 +138,8 @@ class ModelRunner:
 
     def read_shm(self):
         assert self.world_size > 1 and self.rank > 0
-        self.event.wait()
-        n = int.from_bytes(self.shm.buf[0:4], "little")
+        self.event.wait() # Q: 这里为什么要被阻塞？ A：因为需要等待主进程的信号，当主进程完成推理后，会设置event，然后子进程会收到信号，然后继续执行。
+        n = int.from_bytes(self.shm.buf[0:4], "little") #Q：little是什么意思？ 这里的用处是什么？
         method_name, *args = pickle.loads(self.shm.buf[4:n+4])
         self.event.clear()
         return method_name, args
@@ -80,7 +151,7 @@ class ModelRunner:
         self.shm.buf[0:4] = n.to_bytes(4, "little")
         self.shm.buf[4:n+4] = data
         for event in self.event:
-            event.set()
+            event.set() # Q: event.set() 会执行什么操作, 它的基本使用方法是什么？
 
     def call(self, method_name, *args):
         if self.world_size > 1 and self.rank == 0:
@@ -117,7 +188,7 @@ class ModelRunner:
                 module.v_cache = self.kv_cache[1, layer_id]
                 layer_id += 1
 
-    def prepare_block_tables(self, seqs: list[Sequence]):
+    def prepare_block_tables(self, seqs: list[Sequence]): #Q：prepare_block_tables的基本逻辑是什么，什么时候会使用它呢
         max_len = max(len(seq.block_table) for seq in seqs)
         block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
@@ -150,11 +221,11 @@ class ModelRunner:
                     end = start + self.block_size
                 else:
                     end = start + seq.last_block_num_tokens 
-                slot_mapping.extend(list(range(start, end)))
+                slot_mapping.extend(list(range(start, end))) #Q：slot_mapping是什么，这里的用处是什么？ 
         if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
             block_tables = self.prepare_block_tables(seqs)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True) #Q：pin_memory=True是什么意思？ 这里的用处是什么？
+        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True) #Q: non_blocking=True是什么意思？ 这里的用处是什么？
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
@@ -206,19 +277,19 @@ class ModelRunner:
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs) #Q: TO be continued,和flash attention的输入参数有关，目的是为了将模块解耦并放到全局变量中
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
-        logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
-        reset_context()
+        logits = self.run_model(input_ids, positions, is_prefill) # 输出是概率分布
+        token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None # 根据概率分布采样得到token id
+        reset_context() # 重置上下文，因为每个sequence的推理完成后，需要重置上下文，以便下一个sequence的推理使用
         return token_ids
 
     @torch.inference_mode()
-    def capture_cudagraph(self):
+    def capture_cudagraph(self): 
         config = self.config
         hf_config = config.hf_config
         max_bs = min(self.config.max_num_seqs, 512)
-        max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
+        max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size # 向上取整
         input_ids = torch.zeros(max_bs, dtype=torch.int64)
         positions = torch.zeros(max_bs, dtype=torch.int64)
         slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
@@ -229,7 +300,7 @@ class ModelRunner:
         self.graphs = {}
         self.graph_pool = None
 
-        for bs in reversed(self.graph_bs):
+        for bs in reversed(self.graph_bs): # 从大到小，因为大batch size的计算图可以复用小batch size的计算图，Q：复用是什么意思？为啥从大到小可以提升效率， 细节请详细说明
             graph = torch.cuda.CUDAGraph()
             set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
             outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
