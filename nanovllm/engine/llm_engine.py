@@ -21,7 +21,7 @@ class LLMEngine:
         self.ps = []
         self.events = []
         ctx = mp.get_context("spawn") # Q: spawn是什么? 
-        for i in range(1, config.tensor_parallel_size): # 启动自进程，rank=1,2,3...
+        for i in range(1, config.world_size): # 启动自进程，rank=1,2,3...
             event = ctx.Event()
             process = ctx.Process(target=ModelRunner, args=(config, i, event))
             process.start()

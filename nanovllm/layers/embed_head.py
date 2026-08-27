@@ -4,6 +4,7 @@ import torch.nn.functional as F
 import torch.distributed as dist
 
 from nanovllm.utils.context import get_context
+from nanovllm.utils.parallel_state import get_tp_group, get_tp_rank, get_tp_size, get_tp_src_rank
 
 
 class VocabParallelEmbedding(nn.Module):
@@ -14,8 +15,8 @@ class VocabParallelEmbedding(nn.Module):
         embedding_dim: int,
     ):
         super().__init__()
-        self.tp_rank = dist.get_rank()
-        self.tp_size = dist.get_world_size()
+        self.tp_rank = get_tp_rank()
+        self.tp_size = get_tp_size()
         assert num_embeddings % self.tp_size == 0
         self.num_embeddings = num_embeddings
         self.num_embeddings_per_partition = self.num_embeddings // self.tp_size
@@ -38,7 +39,7 @@ class VocabParallelEmbedding(nn.Module):
         y = F.embedding(x, self.weight) #Q: 这个embedding的详细计算步骤是什么？它和普通的linear层是不同的，因为x的shape是(batch_size, seq_len, vocab_size)，而weight的shape是(vocab_size/tp_size, embedding_dim)，直接做乘法是无法对应的
         if self.tp_size > 1:
             y = mask.unsqueeze(1) * y #Q: 讲一下shape吧，我对这里的shape还不清楚
-            dist.all_reduce(y) # 依照我的理解，这是权重并行且为行并行，所以各个gpu计算完成后需要all_reduce，会将各个gpu上的所有相同shape的tensor进行相加，得到最终的tensor。
+            dist.all_reduce(y, group=get_tp_group()) # 依照我的理解，这是权重并行且为行并行，所以各个gpu计算完成后需要all_reduce，会将各个gpu上的所有相同shape的tensor进行相加，得到最终的tensor。
         return y
 
 
@@ -61,6 +62,6 @@ class ParallelLMHead(VocabParallelEmbedding):
         logits = F.linear(x, self.weight)
         if self.tp_size > 1:
             all_logits = [torch.empty_like(logits) for _ in range(self.tp_size)] if self.tp_rank == 0 else None
-            dist.gather(logits, all_logits, 0) # Q: 需要一个gather的使用方法。依照我的理解，这是权重并行且为列并行，所以各个gpu计算完成后需要gather。gather的第一个参数是待gather的tensor，第二个参数是存放gather结果的tensor（由rank0准备），第三个参数是目标rank。
+            dist.gather(logits, all_logits, get_tp_src_rank(), group=get_tp_group()) # Q: 需要一个gather的使用方法。依照我的理解，这是权重并行且为列并行，所以各个gpu计算完成后需要gather。gather的第一个参数是待gather的tensor，第二个参数是存放gather结果的tensor（由rank0准备），第三个参数是目标rank。
             logits = torch.cat(all_logits, -1) if self.tp_rank == 0 else None
         return logits

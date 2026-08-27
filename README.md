@@ -43,6 +43,39 @@ outputs = llm.generate(prompts, sampling_params)
 outputs[0]["text"]
 ```
 
+## Qwen3 MoE
+
+Qwen3 MoE checkpoints are selected automatically from `config.json`. The implementation includes Top-K routing, packed expert weights, grouped prefill execution, Triton decode kernels, Tensor Parallelism, and Expert Parallelism.
+
+```python
+llm = LLM(
+    "/YOUR/QWEN3-MOE/PATH",
+    tensor_parallel_size=2,
+    expert_parallel_size=2,
+    enforce_eager=True,
+)
+```
+
+`tensor_parallel_size * expert_parallel_size` is the total GPU count. Expert Parallelism pipelines two All-to-All chunks with local expert computation and currently requires eager mode. Single-GPU and Tensor Parallel MoE decode can use CUDA Graphs.
+
+The router follows checkpoint Top-K probabilities exactly. It does not drop tokens or override expert choices at inference time, because forced balancing would change model output. Load balancing remains the training-time property encoded by the checkpoint router.
+
+The optional `expert_cache_size` keeps only that many local experts from each MoE layer on GPU and stores the remaining expert weights on CPU. This is an LRU expert-weight cache, not a KV cache. KV cache remains attention state; existing prefix caching already reuses the complete cached Transformer prefix.
+
+```python
+llm = LLM(
+    "/YOUR/QWEN3-MOE/PATH",
+    expert_cache_size=16,
+    enforce_eager=True,
+)
+```
+
+Distributed correctness tests can be run with:
+
+```bash
+torchrun --standalone --nproc-per-node=4 tests/test_moe_distributed.py --tp 2 --ep 2
+```
+
 ## Benchmark
 
 See `bench.py` for benchmark.

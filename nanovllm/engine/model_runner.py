@@ -8,9 +8,11 @@ from multiprocessing.shared_memory import SharedMemory
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
+from nanovllm.models.qwen3_moe import Qwen3MoeForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
+from nanovllm.utils.parallel_state import init_parallel_groups, get_tp_size
 
 
 class ModelRunner:
@@ -20,7 +22,7 @@ class ModelRunner:
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
-        self.world_size = config.tensor_parallel_size
+        self.world_size = config.world_size
         self.rank = rank
         self.event = event
 
@@ -87,6 +89,7 @@ class ModelRunner:
         # NCCL 用于多 GPU 之间的通信，需要先确保 CUDA 可用
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank) #Q:这里用来做什么？？？
         torch.cuda.set_device(rank)
+        init_parallel_groups(config.tensor_parallel_size, config.expert_parallel_size)
 
         # 设置默认数据类型和设备
         default_dtype = torch.get_default_dtype() # float32
@@ -94,7 +97,18 @@ class ModelRunner:
         torch.set_default_device("cuda")
 
         # 加载模型 Q: 以后详细讲
-        self.model = Qwen3ForCausalLM(hf_config)
+        model_class = {
+            "Qwen3ForCausalLM": Qwen3ForCausalLM,
+            "Qwen3MoeForCausalLM": Qwen3MoeForCausalLM,
+        }[hf_config.architectures[0]]
+        if config.expert_parallel_size > 1:
+            assert model_class is Qwen3MoeForCausalLM
+            assert self.enforce_eager, "expert parallelism currently requires enforce_eager=True"
+        if config.expert_cache_size != -1:
+            assert model_class is Qwen3MoeForCausalLM
+            assert self.enforce_eager, "expert cache currently requires enforce_eager=True"
+            hf_config.expert_cache_size = config.expert_cache_size
+        self.model = model_class(hf_config)
         load_model(self.model, config.model)
         self.sampler = Sampler()
 
@@ -175,7 +189,7 @@ class ModelRunner:
         used = total - free
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
-        num_kv_heads = hf_config.num_key_value_heads // self.world_size
+        num_kv_heads = hf_config.num_key_value_heads // get_tp_size()
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.torch_dtype.itemsize
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
