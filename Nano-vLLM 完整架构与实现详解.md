@@ -1062,6 +1062,391 @@ llm = LLM(
 
 ---
 
+## 附录：代码阅读问答
+
+本附录整理阅读 `model_runner.py`、`embed_head.py`、`attention.py` 和 `sampler.py` 时遇到的问题。以下说明以当前仓库代码的实际行为为准。
+
+### 1. `prepare_prefill()` 如何组织输入？
+
+`prepare_prefill()` 不把不同长度的序列补齐成 padded batch，而是把本轮需要计算的 token 拼成一维 packed batch，并用元数据保存边界和 KV Cache 地址。
+
+- `input_ids`：尚未缓存的 token。
+- `positions`：这些 token 在完整序列中的绝对位置，供 RoPE 使用。
+- `cu_seqlens_q`：各序列 Query 的累计边界。
+- `cu_seqlens_k`：各序列完整 K/V 上下文的累计边界。
+- `max_seqlen_q/max_seqlen_k`：batch 内最大 Q、K 长度，供 FlashAttention 规划 kernel。
+- `slot_mapping`：每个新 token 的 K/V 写入哪个物理 Cache slot。
+- `block_tables`：逻辑 block 到物理 block 的映射。
+
+```python
+for seq in seqs:
+    seqlen = len(seq)
+    input_ids.extend(seq[seq.num_cached_tokens:])
+    positions.extend(range(seq.num_cached_tokens, seqlen))
+    seqlen_q = seqlen - seq.num_cached_tokens
+    seqlen_k = seqlen
+```
+
+若完整序列为 `[A,B,C,D,E,F]`，前四个 token 已缓存：
+
+```text
+input_ids = [E,F]
+positions = [4,5]
+seqlen_q = 2
+seqlen_k = 6
+```
+
+只需计算 E、F 的 Query，但它们仍需读取 A 到 F 的 K/V。
+
+累计边界示例：三个序列的 Query 长度为 2、5、3：
+
+```text
+cu_seqlens_q = [0,2,7,10]
+序列 0：q[0:2]
+序列 1：q[2:7]
+序列 2：q[7:10]
+```
+
+FlashAttention 依靠累计边界隔离 packed tensor 中的不同序列。
+
+`slot_mapping` 计算：
+
+```python
+start = seq.block_table[i] * self.block_size
+```
+
+即：
+
+```text
+slot = physical_block_id × block_size + block_offset
+```
+
+若 `block_size=256`、物理 block ID 为 7，则该 block 对应 slot 1792 到 2047。最后一个 block 只加入真实 token 数，避免写入未使用位置。
+
+当前缀缓存命中时，`seqlens_k > seqlens_q`。历史 K/V 可能分散在不连续物理 block 中，因此需构建 `block_tables`，供 FlashAttention 完成逻辑位置到物理 block 的寻址。
+
+```python
+torch.tensor(..., pin_memory=True).cuda(non_blocking=True)
+```
+
+- `pin_memory=True`：CPU tensor 使用页锁定内存，GPU DMA 可直接读取。
+- `non_blocking=True`：请求异步 CPU 到 GPU 复制。
+- 两者配合才能通常实现真正异步传输。
+- 同一 CUDA stream 的顺序保证模型不会在复制完成前读取输入。
+
+`set_context(...)` 把 Attention 元数据放入全局 Context，避免这些参数逐层穿过整个模型调用栈。
+
+### 2. 为什么新 Query 需要完整 K/V？
+
+假设缓存 token 为 A、B、C、D，本轮 token 为 E、F：
+
+```text
+Q_E 可关注 K_A、K_B、K_C、K_D、K_E
+Q_F 可关注 K_A、K_B、K_C、K_D、K_E、K_F
+```
+
+所以 Query 长度为 2，K/V 长度为 6。完整 K/V 由“历史缓存 K/V + 本轮新计算 K/V”组成。新 K/V 先根据 `slot_mapping` 写入 KV Cache，再参与本轮 Attention；`causal=True` 保证 E 不能看到未来位置 F。
+
+历史 Query 的输出已经算完，不需要保存；历史 K/V 会被未来 Query 反复使用。因此它叫 KV Cache，而不是 QKV Cache。
+
+### 3. 为什么使用 packed token，而不是 padded batch？
+
+序列长度为 `[2,5,3]` 时，padded batch 为：
+
+```text
+A: [a1,a2,PAD,PAD,PAD]
+B: [b1,b2,b3,b4,b5]
+C: [c1,c2,c3,PAD,PAD]
+```
+
+共 15 个位置，只有 10 个真实 token。即使 Attention mask 排除 PAD，Embedding、RMSNorm、QKV projection、MLP 等仍可能处理无效位置。
+
+Packed batch：
+
+```text
+[a1,a2,b1,b2,b3,b4,b5,c1,c2,c3]
+```
+
+只处理 10 个真实 token，得到：
+
+```text
+hidden_states = [total_real_tokens, hidden_size]
+```
+
+收益：消除 padding 计算、减少中间激活显存、适应长度差异大的在线请求，并直接匹配 `flash_attn_varlen_func`。Packed 只改变物理布局；`cu_seqlens_q/cu_seqlens_k` 仍严格隔离各序列。
+
+### 4. `prepare_decode()` 如何工作？
+
+Decode 每轮每个序列只计算最新 token：
+
+```python
+input_ids.append(seq.last_token)
+positions.append(len(seq) - 1)
+context_lens.append(len(seq))
+slot_mapping.append(
+    seq.block_table[-1] * self.block_size
+    + seq.last_block_num_tokens - 1
+)
+```
+
+- `last_token`：上轮采样后追加的 token。
+- `len(seq)-1`：其绝对位置。
+- `context_lens`：该序列完整 KV 上下文长度。
+- `slot_mapping`：该 token 的新 K/V 写入位置。
+
+Decode 始终需要 `block_tables`，因为当前一个 Query 必须读取分散在物理 block 池中的全部历史 K/V。
+
+### 5. CUDA Graph 分支如何工作？
+
+Decode 计算量小，CPU 逐个提交 GPU kernel 的开销占比高。CUDA Graph 预先捕获前向操作，之后通过 `graph.replay()` 一次提交。
+
+Graph 要求 tensor 地址和 shape 固定，因此每轮把动态数据原地复制到捕获时创建的静态 buffer：
+
+```python
+graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
+graph_vars["input_ids"][:bs] = input_ids
+graph_vars["positions"][:bs] = positions
+```
+
+实际 batch 为 6 时可选择容量 8 的 Graph；多余两个 lane 是 padding。不能把静态 tensor 替换成新 tensor，因为 Graph 内 kernel 仍指向捕获时的旧地址。
+
+```python
+graph_vars["slot_mapping"].fill_(-1)
+graph_vars["slot_mapping"][:bs] = context.slot_mapping
+graph_vars["context_lens"].zero_()
+graph_vars["context_lens"][:bs] = context.context_lens
+```
+
+`slot=-1` 让 Triton kernel 跳过 padding lane；`context_len=0` 使其不读取有效 KV。回放后只取真实 batch：
+
+```python
+graph.replay()
+return self.model.compute_logits(graph_vars["outputs"][:bs])
+```
+
+当前实现只捕获模型主体；LM Head 和采样仍在 Graph 外。
+
+### 6. Gumbel-Max 采样代码如何工作？
+
+```python
+logits = logits.float().div_(temperatures.unsqueeze(1))
+probs = torch.softmax(logits, dim=-1)
+sample_tokens = probs.div_(
+    torch.empty_like(probs).exponential_(1).clamp_min_(1e-10)
+).argmax(dim=-1)
+```
+
+- `float()` 提高 Softmax 数值稳定性。
+- `temperatures.unsqueeze(1)` 把 `[B]` 变为 `[B,1]`，使每个序列的温度广播到词表维。
+- 温度小于 1 时分布更尖锐，大于 1 时更平坦。
+- `softmax` 才把 logits 转成概率；`run_model()` 返回的不是概率。
+- `exponential_(1)` 生成独立随机变量 `E_i ~ Exp(1)`。
+- `clamp_min_(1e-10)` 防止除零。
+- `argmax_i(p_i/E_i)` 与经典 `argmax_i(log p_i + G_i)` Gumbel-Max 采样等价，结果服从分类分布 `p`。
+
+### 7. rank 0 的共享内存通信叫什么？
+
+严格名称是进程间通信（IPC）。本项目具体使用：
+
+```text
+SharedMemory + multiprocessing.Event + pickle
+```
+
+- `SharedMemory` 保存方法名和参数。
+- `pickle` 把 Python 对象序列化为字节。
+- `Event` 通知 worker 有新命令。
+- rank 0 是命令生产者；其他 rank 等待、读取并执行同名方法。
+
+可称为“基于共享内存和事件通知的主从式 IPC 控制通道”，上层模式近似 RPC，但没有请求 ID、返回值通道、超时、错误传播和并发请求管理。
+
+需要区分：
+
+1. 控制面：`SharedMemory + Event` 传输方法名和 `Sequence` 元数据。
+2. 数据面：NCCL 传输 GPU tensor，执行 `all_reduce`、`gather`、`barrier` 等 collective。
+
+其他方式包括 `multiprocessing.Pipe/Queue`、共享内存配合 `Semaphore/Condition`、Unix Domain Socket、TCP Socket、`dist.broadcast_object_list()`、`dist.broadcast()`、PyTorch RPC、ZeroMQ、gRPC 和 Ray Actor。
+
+当前实现适合单机同步教学引擎，但固定共享内存名、固定 1 MiB 容量、无错误回传、无 worker 完成确认和固定初始化端口都不适合直接作为生产级协议。
+
+### 8. KV Cache 的完整维度是什么？
+
+完整分配 shape：
+
+```text
+[2, num_layers, num_physical_blocks, block_size,
+ num_kv_heads_per_rank, head_dim]
+```
+
+- `2`：K 和 V。
+- `num_layers`：Transformer 层数。
+- `num_physical_blocks`：物理 KV block 数。
+- `block_size`：每个 block 的 token 容量。
+- `num_kv_heads_per_rank`：当前 TP rank 的 KV head 数。
+- `head_dim`：每个 head 的维度。
+
+每层 Attention 取得：
+
+```python
+module.k_cache = self.kv_cache[0, layer_id]
+module.v_cache = self.kv_cache[1, layer_id]
+```
+
+所以单层 K 或 V shape 为：
+
+```text
+[num_physical_blocks, block_size,
+ num_kv_heads_per_rank, head_dim]
+```
+
+前两维可逻辑展平为 token slot。传统连续 KV Cache 常用 `[2,layers,batch,max_seq_len,kv_heads,head_dim]`；Paged KV Cache 用 `[num_blocks,block_size]` 取代 `[batch,max_seq_len]`，使请求共享物理块池。
+
+### 9. 为什么 Vocab Parallel Embedding 要减去 `vocab_start_idx`？
+
+假设 `vocab_size=8`、`tp_size=2`：
+
+```text
+rank 0 保存全局 token 0..3
+rank 1 保存全局 token 4..7
+```
+
+每个本地权重 tensor 的行号仍从 0 开始。rank 1 中：
+
+```text
+本地行 0 = 全局 token 4
+本地行 1 = 全局 token 5
+本地行 2 = 全局 token 6
+本地行 3 = 全局 token 7
+```
+
+因此：
+
+```text
+local_token_id = global_token_id - vocab_start_idx
+```
+
+全局 token 6 在 rank 1 上对应 `6-4=2`。
+
+完整执行：
+
+```python
+mask = (x >= self.vocab_start_idx) & (x < self.vocab_end_idx)
+x = mask * (x - self.vocab_start_idx)
+y = F.embedding(x, self.weight)
+y = mask.unsqueeze(1) * y
+dist.all_reduce(y)
+```
+
+1. `mask` 判断 token 是否属于当前 rank。
+2. 本 rank token 转为本地行号。
+3. 非本 rank token 变为 0，避免 `F.embedding()` 索引越界。
+4. 查表后再次乘 mask，把占位行 0 的假结果清零。
+5. `all_reduce(sum)` 相加各 rank 输出。每个 token 只有一个 rank 保留真实 embedding，因此所有 rank 最终得到完整 hidden states。
+
+`x` 是整数 token ID tensor，不是 `[batch,seq,vocab]` one-hot tensor：
+
+```text
+x = [N]
+weight = [local_vocab_size, hidden_size]
+y = [N, hidden_size]
+y[i] = weight[x[i]]
+```
+
+`mask.unsqueeze(1)` 把 `[N]` 变成 `[N,1]`，再广播到 `[N,hidden_size]`，按 token 清零整条向量。
+
+### 10. `ParallelLMHead` 为什么 Prefill 只选择最后位置？
+
+```python
+last_indices = context.cu_seqlens_q[1:] - 1
+x = x[last_indices].contiguous()
+```
+
+若 packed hidden states 为 `[A0,A1,B0,B1,B2,C0]`：
+
+```text
+cu_seqlens_q = [0,2,5,6]
+last_indices = [1,4,5]
+```
+
+选择 `[A1,B2,C0]`。Causal LM 用 prompt 最后位置预测第一个 completion token，不需要为 prompt 中间位置采样。这里 `x` 是经过所有 Transformer 层后的 hidden states，不是原始 embedding。
+
+每张 GPU 计算自己词表分片的 logits：
+
+```text
+local_logits = [batch_size, vocab_size/tp_size]
+```
+
+`dist.gather()` 把它们发送到 rank 0；rank 0 沿最后一维拼接为 `[batch_size,vocab_size]` 并采样。其他 rank 不保留完整 logits。
+
+### 11. Triton KV Cache 写入 kernel 如何工作？
+
+Kernel 目标等价于：
+
+```python
+for token_idx in range(N):
+    slot = slot_mapping[token_idx]
+    if slot == -1:
+        continue
+    k_cache_flat[slot] = key[token_idx]
+    v_cache_flat[slot] = value[token_idx]
+```
+
+输入 shape：
+
+```text
+key/value = [N, num_kv_heads, head_dim]
+k_cache/v_cache = [num_blocks, block_size, num_kv_heads, head_dim]
+slot_mapping = [N]
+```
+
+`store_kvcache_kernel[(N,)](...)` 启动 N 个 Triton program，每个 program 处理一个 token：
+
+```python
+idx = tl.program_id(0)
+slot = tl.load(slot_mapping_ptr + idx)
+if slot == -1:
+    return
+```
+
+`idx` 是 token 编号，`slot` 是目标物理位置。`-1` 用于 CUDA Graph padding lane。
+
+令：
+
+```text
+D = num_kv_heads × head_dim
+```
+
+`D: tl.constexpr` 表示编译期常量，使 Triton 为固定向量宽度生成专用 kernel。
+
+```python
+key_offsets = idx * key_stride + tl.arange(0, D)
+value_offsets = idx * value_stride + tl.arange(0, D)
+key = tl.load(key_ptr + key_offsets)
+value = tl.load(value_ptr + value_offsets)
+```
+
+`tl.arange(0,D)` 创建并行 lane，一次加载该 token 的全部 KV heads。显式 `stride(0)` 允许 K/V 是合并 QKV tensor 切分出的 view。
+
+```python
+cache_offsets = slot * D + tl.arange(0, D)
+tl.store(k_cache_ptr + cache_offsets, key)
+tl.store(v_cache_ptr + cache_offsets, value)
+```
+
+每个物理 token slot 占连续 D 个标量。上述代码等价于：
+
+```python
+block_id = slot // block_size
+block_offset = slot % block_size
+k_cache[block_id, block_offset, :, :] = key[idx, :, :]
+v_cache[block_id, block_offset, :, :] = value[idx, :, :]
+```
+
+包装函数中的 stride 断言保证 head 内连续、同一 token 的多个 KV heads 连续、Cache 中相邻 token 相隔 D 个元素，并保证每个输入 token 恰好有一个 slot。
+
+使用 Triton 可在单个 kernel 中完成 slot 读取、无效 lane 判断、K/V 加载和散写，避免 boolean indexing 临时 tensor及多个 PyTorch kernel。
+
+---
+
 **文档结束**
 
-> 本文档基于完整的代码学习过程整理，涵盖了 nano-vllm 项目的所有核心内容。建议结合源代码阅读，深入理解每个细节。
+> 本文档基于完整的代码学习过程整理，涵盖了 nano-vllm 的核心架构、实现细节和代码阅读问答。建议结合源代码阅读，深入理解每个细节。

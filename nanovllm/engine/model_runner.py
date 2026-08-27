@@ -203,7 +203,7 @@ class ModelRunner:
         max_seqlen_k = 0
         slot_mapping = []
         block_tables = None
-        for seq in seqs:
+        for seq in seqs: 
             seqlen = len(seq)
             input_ids.extend(seq[seq.num_cached_tokens:])
             positions.extend(list(range(seq.num_cached_tokens, seqlen)))
@@ -221,10 +221,10 @@ class ModelRunner:
                     end = start + self.block_size
                 else:
                     end = start + seq.last_block_num_tokens 
-                slot_mapping.extend(list(range(start, end))) #Q：slot_mapping是什么，这里的用处是什么？ 
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
-            block_tables = self.prepare_block_tables(seqs)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True) #Q：pin_memory=True是什么意思？ 这里的用处是什么？
+                slot_mapping.extend(list(range(start, end))) #Q：slot_mapping是什么，这里的用处是什么？ A:加入每个新 token 对应的物理 KV Cache slot。
+        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # 比较 batch 的：完整 KV token 总数 vs 本轮 query token 总数
+            block_tables = self.prepare_block_tables(seqs) # 无前缀缓存时，Prefill 的 K/V 都是当前连续 tensor，可以直接使用 k、v，不需要 block_tables 读取历史缓存。
+        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True) #Q：pin_memory=True是什么意思？ 这里的用处是什么？ A：Pinned memory 可减少中间复制，并支持真正异步 CPU 到 GPU 传输。CPU 到 GPU 真正异步通常要求源 tensor 位于 pinned memory，因此pin_memory=True和cuda(non_blocking=True)是配套使用。
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True) #Q: non_blocking=True是什么意思？ 这里的用处是什么？
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
@@ -239,8 +239,8 @@ class ModelRunner:
         context_lens = []
         for seq in seqs:
             input_ids.append(seq.last_token)
-            positions.append(len(seq) - 1)
-            context_lens.append(len(seq))
+            positions.append(len(seq) - 1) #最新 token 的绝对位置。
+            context_lens.append(len(seq)) #记录当前完整上下文长度，FlashAttention Decode 调用 flash_attn_with_kvcache 需要
             slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens  - 1)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
@@ -262,19 +262,19 @@ class ModelRunner:
         if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
             return self.model.compute_logits(self.model(input_ids, positions))
         else:
-            bs = input_ids.size(0)
+            bs = input_ids.size(0) #Graph记录GPU的一串操作，然后通过replay运行整个图。被捕获 kernel 使用的tensor 地址，tensor shape, 操作拓扑必须稳定，所以不能把本轮新建 tensor 直接交给 Graph。需要把数据复制到捕获时建立的静态 buffer
             context = get_context()
-            graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
+            graph = self.graphs[next(x for x in self.graph_bs if x >= bs)] #选择第一个容量不小于实际 batch 的 CUDA Graph。
             graph_vars = self.graph_vars
             graph_vars["input_ids"][:bs] = input_ids
             graph_vars["positions"][:bs] = positions
-            graph_vars["slot_mapping"].fill_(-1)
+            graph_vars["slot_mapping"].fill_(-1) #先把整个最大 buffer 填为 -1，后续Triton KV 写入 kernel 中，padding lane 不写 KV Cache。
             graph_vars["slot_mapping"][:bs] = context.slot_mapping
-            graph_vars["context_lens"].zero_()
+            graph_vars["context_lens"].zero_() #所有 lane 的上下文长度清零，防止残留上轮较大 batch 的数据。
             graph_vars["context_lens"][:bs] = context.context_lens
             graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
-            graph.replay()
-            return self.model.compute_logits(graph_vars["outputs"][:bs])
+            graph.replay() #replay() 通常是异步提交，不代表 CPU 在这一行等待所有 GPU 工作完成。后续 GPU 操作位于同一 stream，会自动等待 Graph 中前序工作完成。
+            return self.model.compute_logits(graph_vars["outputs"][:bs]) #outputs[:bs] = self.model(input_ids[:bs], positions[:bs])
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs) #Q: TO be continued,和flash attention的输入参数有关，目的是为了将模块解耦并放到全局变量中
